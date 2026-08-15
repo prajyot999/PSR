@@ -1,0 +1,445 @@
+color_trading/
+├── app.py
+├── templates/
+│   └── index.html
+└── requirements.txt
+flask
+from flask import Flask, render_template, request, jsonify, session
+import random
+import time
+from datetime import datetime
+
+app = Flask(__name__)
+app.secret_key = "color-trading-demo-secret-key-change-this"
+
+# Game settings
+COLORS = ["Red", "Green", "Violet"]
+MULTIPLIER = {
+    "Red": 2,
+    "Green": 2,
+    "Violet": 4.5   # Violet has higher payout (like real color trading games)
+}
+
+def get_user_data():
+    if "balance" not in session:
+        session["balance"] = 1000.0          # Starting balance
+        session["history"] = []
+        session["current_round"] = None
+        session["round_end_time"] = None
+    return session
+
+def generate_result():
+    # Weighted probabilities (similar to real color trading games)
+    # Red/Green ~45% each, Violet ~10%
+    weights = [45, 45, 10]
+    return random.choices(COLORS, weights=weights, k=1)[0]
+
+@app.route("/")
+def index():
+    data = get_user_data()
+    return render_template("index.html", balance=data["balance"])
+
+@app.route("/api/status")
+def status():
+    data = get_user_data()
+    now = time.time()
+
+    # Start new round if needed
+    if data["round_end_time"] is None or now >= data["round_end_time"]:
+        result = generate_result()
+        data["current_round"] = {
+            "result": result,
+            "start_time": now,
+            "end_time": now + 30
+        }
+        data["round_end_time"] = now + 30
+        session.modified = True
+
+    remaining = max(0, int(data["round_end_time"] - now))
+
+    return jsonify({
+        "balance": round(data["balance"], 2),
+        "remaining": remaining,
+        "history": data["history"][-10:][::-1],  # last 10 results
+        "current_result": data["current_round"]["result"] if remaining == 0 else None
+    })
+
+@app.route("/api/bet", methods=["POST"])
+def place_bet():
+    data = get_user_data()
+    payload = request.json
+
+    color = payload.get("color")
+    amount = float(payload.get("amount", 0))
+
+    if color not in COLORS:
+        return jsonify({"success": False, "message": "Invalid color"})
+
+    if amount <= 0:
+        return jsonify({"success": False, "message": "Invalid amount"})
+
+    if amount > data["balance"]:
+        return jsonify({"success": False, "message": "Insufficient balance"})
+
+    now = time.time()
+    if data["round_end_time"] is None or now >= data["round_end_time"] - 3:
+        return jsonify({"success": False, "message": "Betting closed for this round"})
+
+    # Deduct amount
+    data["balance"] -= amount
+
+    # Store pending bet (in real app use database)
+    if "pending_bets" not in session:
+        session["pending_bets"] = []
+
+    session["pending_bets"].append({
+        "color": color,
+        "amount": amount,
+        "round_end": data["round_end_time"]
+    })
+    session.modified = True
+
+    return jsonify({
+        "success": True,
+        "message": f"Bet placed: ₹{amount} on {color}",
+        "balance": round(data["balance"], 2)
+    })
+
+@app.route("/api/settle")
+def settle():
+    """Settle all pending bets of the completed round"""
+    data = get_user_data()
+    now = time.time()
+
+    if "pending_bets" not in session or not session["pending_bets"]:
+        return jsonify({"settled": False})
+
+    result = data["current_round"]["result"]
+    total_win = 0
+    settled_bets = []
+
+    remaining_bets = []
+    for bet in session["pending_bets"]:
+        if now >= bet["round_end"]:
+            win_amount = 0
+            if bet["color"] == result:
+                win_amount = bet["amount"] * MULTIPLIER[result]
+                total_win += win_amount
+
+            settled_bets.append({
+                "color": bet["color"],
+                "amount": bet["amount"],
+                "result": result,
+                "won": win_amount > 0,
+                "win_amount": win_amount
+            })
+        else:
+            remaining_bets.append(bet)
+
+    session["pending_bets"] = remaining_bets
+    data["balance"] += total_win
+
+    # Add to history
+    data["history"].append({
+        "time": datetime.now().strftime("%H:%M:%S"),
+        "result": result,
+        "bets": settled_bets
+    })
+
+    session.modified = True
+
+    return jsonify({
+        "settled": True,
+        "result": result,
+        "total_win": round(total_win, 2),
+        "balance": round(data["balance"], 2),
+        "details": settled_bets
+    })
+
+@app.route("/api/reset")
+def reset_balance():
+    session.clear()
+    return jsonify({"success": True, "message": "Balance reset to ₹1000"})
+
+if __name__ == "__main__":
+    app.run(debug=True, port=5000)
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Color Trading Demo</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; font-family: 'Segoe UI', sans-serif; }
+        body { background: #0f172a; color: #e2e8f0; min-height: 100vh; padding: 20px; }
+        .container { max-width: 480px; margin: 0 auto; }
+        .header { text-align: center; margin-bottom: 25px; }
+        .header h1 { font-size: 28px; color: #38bdf8; }
+        .balance-box {
+            background: linear-gradient(135deg, #1e293b, #334155);
+            padding: 18px;
+            border-radius: 16px;
+            text-align: center;
+            margin-bottom: 20px;
+            border: 1px solid #475569;
+        }
+        .balance-box .label { font-size: 14px; color: #94a3b8; }
+        .balance-box .amount { font-size: 32px; font-weight: 700; color: #4ade80; margin-top: 5px; }
+        
+        .timer {
+            text-align: center;
+            font-size: 48px;
+            font-weight: 700;
+            margin: 20px 0;
+            color: #fbbf24;
+        }
+        
+        .result-box {
+            height: 80px;
+            border-radius: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 28px;
+            font-weight: 700;
+            margin-bottom: 20px;
+            transition: all 0.3s;
+        }
+        .result-Red { background: #ef4444; }
+        .result-Green { background: #22c55e; }
+        .result-Violet { background: #a855f7; }
+        .result-waiting { background: #334155; color: #94a3b8; }
+
+        .colors {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 12px;
+            margin-bottom: 20px;
+        }
+        .color-btn {
+            padding: 20px 10px;
+            border: none;
+            border-radius: 14px;
+            font-size: 16px;
+            font-weight: 600;
+            color: white;
+            cursor: pointer;
+            transition: transform 0.15s;
+        }
+        .color-btn:active { transform: scale(0.96); }
+        .btn-Red { background: #ef4444; }
+        .btn-Green { background: #22c55e; }
+        .btn-Violet { background: #a855f7; }
+
+        .bet-controls {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+        .bet-controls input {
+            flex: 1;
+            padding: 14px;
+            border-radius: 12px;
+            border: 1px solid #475569;
+            background: #1e293b;
+            color: white;
+            font-size: 16px;
+            text-align: center;
+        }
+        .quick-bets {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 25px;
+            flex-wrap: wrap;
+        }
+        .quick-bets button {
+            flex: 1;
+            padding: 10px;
+            border-radius: 10px;
+            border: 1px solid #475569;
+            background: #1e293b;
+            color: #e2e8f0;
+            cursor: pointer;
+        }
+
+        .history {
+            background: #1e293b;
+            border-radius: 16px;
+            padding: 15px;
+            border: 1px solid #334155;
+        }
+        .history h3 { margin-bottom: 12px; font-size: 16px; color: #94a3b8; }
+        .history-item {
+            display: flex;
+            justify-content: space-between;
+            padding: 8px 0;
+            border-bottom: 1px solid #334155;
+            font-size: 14px;
+        }
+        .badge {
+            padding: 3px 10px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+            color: white;
+        }
+        .badge-Red { background: #ef4444; }
+        .badge-Green { background: #22c55e; }
+        .badge-Violet { background: #a855f7; }
+
+        .message {
+            text-align: center;
+            padding: 12px;
+            border-radius: 12px;
+            margin-bottom: 15px;
+            font-weight: 500;
+            display: none;
+        }
+        .message.show { display: block; }
+        .msg-success { background: #166534; color: #bbf7d0; }
+        .msg-error { background: #7f1d1d; color: #fecaca; }
+        .msg-info { background: #1e3a8a; color: #bfdbfe; }
+
+        .reset-btn {
+            width: 100%;
+            margin-top: 15px;
+            padding: 12px;
+            background: #475569;
+            border: none;
+            border-radius: 12px;
+            color: white;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎨 Color Trading</h1>
+            <p style="color:#94a3b8; margin-top:5px;">Demo Version</p>
+        </div>
+
+        <div class="balance-box">
+            <div class="label">Your Balance</div>
+            <div class="amount" id="balance">₹{{ balance }}</div>
+        </div>
+
+        <div class="timer" id="timer">30</div>
+
+        <div class="result-box result-waiting" id="resultBox">
+            Waiting for result...
+        </div>
+
+        <div id="message" class="message"></div>
+
+        <div class="colors">
+            <button class="color-btn btn-Red" onclick="placeBet('Red')">RED<br><small>x2</small></button>
+            <button class="color-btn btn-Green" onclick="placeBet('Green')">GREEN<br><small>x2</small></button>
+            <button class="color-btn btn-Violet" onclick="placeBet('Violet')">VIOLET<br><small>x4.5</small></button>
+        </div>
+
+        <div class="bet-controls">
+            <input type="number" id="betAmount" value="10" min="1" step="1">
+        </div>
+
+        <div class="quick-bets">
+            <button onclick="setAmount(10)">10</button>
+            <button onclick="setAmount(50)">50</button>
+            <button onclick="setAmount(100)">100</button>
+            <button onclick="setAmount(500)">500</button>
+        </div>
+
+        <div class="history">
+            <h3>Recent Results</h3>
+            <div id="historyList">Loading...</div>
+        </div>
+
+        <button class="reset-btn" onclick="resetBalance()">Reset Balance</button>
+    </div>
+
+    <script>
+        let selectedColor = null;
+
+        function setAmount(val) {
+            document.getElementById("betAmount").value = val;
+        }
+
+        function showMessage(text, type = "info") {
+            const el = document.getElementById("message");
+            el.textContent = text;
+            el.className = `message show msg-${type}`;
+            setTimeout(() => el.classList.remove("show"), 3000);
+        }
+
+        async function placeBet(color) {
+            const amount = parseFloat(document.getElementById("betAmount").value);
+            if (!amount || amount <= 0) {
+                showMessage("Enter valid amount", "error");
+                return;
+            }
+
+            const res = await fetch("/api/bet", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ color, amount })
+            });
+            const data = await res.json();
+
+            if (data.success) {
+                showMessage(data.message, "success");
+                document.getElementById("balance").textContent = "₹" + data.balance;
+            } else {
+                showMessage(data.message, "error");
+            }
+        }
+
+        async function updateStatus() {
+            const res = await fetch("/api/status");
+            const data = await res.json();
+
+            document.getElementById("balance").textContent = "₹" + data.balance;
+            document.getElementById("timer").textContent = data.remaining;
+
+            const resultBox = document.getElementById("resultBox");
+            if (data.remaining === 0 && data.current_result) {
+                resultBox.className = `result-box result-${data.current_result}`;
+                resultBox.textContent = data.current_result;
+                
+                // Settle bets
+                fetch("/api/settle").then(r => r.json()).then(settleData => {
+                    if (settleData.settled) {
+                        if (settleData.total_win > 0) {
+                            showMessage(`You won ₹${settleData.total_win}!`, "success");
+                        }
+                        document.getElementById("balance").textContent = "₹" + settleData.balance;
+                    }
+                });
+            } else {
+                resultBox.className = "result-box result-waiting";
+                resultBox.textContent = "Waiting for result...";
+            }
+
+            // History
+            const historyHtml = data.history.map(h => `
+                <div class="history-item">
+                    <span>${h.time}</span>
+                    <span class="badge badge-${h.result}">${h.result}</span>
+                </div>
+            `).join("") || "<div style='color:#64748b'>No history yet</div>";
+            
+            document.getElementById("historyList").innerHTML = historyHtml;
+        }
+
+        async function resetBalance() {
+            if (confirm("Reset balance to ₹1000?")) {
+                await fetch("/api/reset");
+                location.reload();
+            }
+        }
+
+        // Update every second
+        setInterval(updateStatus, 1000);
+        updateStatus();
+    </script>
+</body>
+</html>
